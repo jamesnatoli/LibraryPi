@@ -201,11 +201,12 @@ def find_handbrake_title(log_output):
         if current_title_duration >= 3600 and current_title_duration > longest_duration:
             longest_duration = current_title_duration
             best_title_index = current_index
+            best_title_valid_chapters = valid_chapters
             chapter_range = f'1-{valid_chapters}'
 
     # Final Evaluation
     if best_title_index is not None:
-        print(f"Optimal title found: Index {best_title_index} ({longest_duration} seconds) with {valid_chapters} valid chapters")
+        print(f"Optimal title found: Index {best_title_index} ({longest_duration} seconds) with {best_title_valid_chapters} valid chapters")
         return best_title_index, chapter_range
 
     print('No individual title met the main feature requirements (>1hr, valid chapters).')
