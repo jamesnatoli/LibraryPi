@@ -23,24 +23,33 @@ def printStarring( movie):
         print(f'\t{actor['name']} as {actor['character']}')
         i = i + 1
 
-def runCommandWithProgress( cmd, debug=1):
-    if (debug): print (f'>> {cmd}')
-    run_handbrake_with_progress(shlex.split(cmd))
+def runCommandWithProgress( cmdList, debug=1):
+    args = cmdList
+    display_cmd = shlex.join(str(arg) for arg in cmdList)
+
+    if (debug): print (f'>> {display_cmd}')
+    return_code = run_handbrake_with_progress(args)
+    if return_code == 0:
+        print("\nEncoding complete successfully!")
+    else:
+        print(f"\nHandBrake failed with exit code: {return_code}")
+        exit(1)
         
 def runCommand( cmd, debug=1):
-    if (debug): print (f'>> {cmd}')
-    return subprocess.run( shlex.split(cmd), capture_output=True, text=True, encoding='utf-8')
+    if isinstance(cmd, str):
+        args = shlex.split(cmd)
+        display_cmd = cmd
+    else:
+        args = cmd
+        display_cmd = shlex.join(str(arg) for arg in cmd) 
+
+    if (debug): print (f'>> {display_cmd}')
+    return subprocess.run( args, capture_output=True, text=True, encoding='utf-8', errors='replace')
 
 def checkMountPoint(debug=1):
     # Check what's there
-    matched = []
-    check_results = runCommand( 'df -h', debug)
-    for line in check_results.stdout.splitlines():
-        if debug: print(line)
-        if (re.search('/dev/sr0.*', line)):
-            matched = line.split()
-
-    return matched
+    check_results = runCommand( 'findmnt -n -o TARGET /dev/sr0', debug)
+    return check_results.stdout.strip()
 
 def selectMovie( query, confirmMovie=True):
     """Helper function to select a movie"""
@@ -84,7 +93,8 @@ def run_handbrake_with_progress(cmd_args: list):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        bufsize=1
+        bufsize=1,
+        errors='replace'
     )
 
     # Initialize tqdm progress bar set to 100%
@@ -112,11 +122,6 @@ def run_handbrake_with_progress(cmd_args: list):
     process.stdout.close()
     return_code = process.wait()
     pbar.close()
-
-    if return_code == 0:
-        print("\nEncoding complete successfully!")
-    else:
-        print(f"\nHandBrake failed with exit code: {return_code}")
 
     return return_code
 
@@ -149,12 +154,14 @@ def find_handbrake_title(log_output):
 
     best_title_index = None
     longest_duration = 0
+    valid_chapters = 0
 
     # 4. Iterate through every title block to find the longest valid candidate
     for block in title_blocks:
         # Extract the title index number from the header line (e.g., "+ title 11:")
         index_match = re.search(r"\+\s+title\s+(\d+):", block)
         if not index_match:
+            print('Couldn\'t find index... skipping this block')
             continue
         current_index = int(index_match.group(1))
 
@@ -166,50 +173,72 @@ def find_handbrake_title(log_output):
         chapter_pattern = r"\+\s+(\d+):\s+duration\s+(\d{2}:\d{2}:\d{2})"
         chapters = re.findall(chapter_pattern, block)
         if not chapters:
+            print('Couldn\'t find chapters... skipping this block')
             continue
 
         # Validate chapter durations and accumulate total time
         has_invalid_chapter = False
         current_title_duration = 0
+        valid_chapters = 0
         
-        for chap_num, duration in chapters:
+        for i, (chap_num, duration) in enumerate(chapters):
             if duration == "00:00:00":
+                if i == len(chapters) -1:
+                    continue
                 has_invalid_chapter = True
                 break
-            
+
+            valid_chapters += 1
             h, m, s = map(int, duration.split(':'))
             current_title_duration += (h * 3600) + (m * 60) + s
 
         # Skip this title if it contains corrupt/zero-length chapters
         if has_invalid_chapter:
+            print('Found invalid (00:00:00) chapter... skipping this block')
             continue
 
         # 5. Track the absolute longest valid title that clears the 1-hour marker
         if current_title_duration >= 3600 and current_title_duration > longest_duration:
             longest_duration = current_title_duration
             best_title_index = current_index
+            chapter_range = f'1-{valid_chapters}'
 
     # Final Evaluation
     if best_title_index is not None:
-        print(f"Optimal title found: Index {best_title_index} ({longest_duration} seconds)")
-        return best_title_index
+        print(f"Optimal title found: Index {best_title_index} ({longest_duration} seconds) with {valid_chapters} valid chapters")
+        return best_title_index, chapter_range
 
     print('No individual title met the main feature requirements (>1hr, valid chapters).')
-    return None
+    return None, None
 
 def mergeMovies( newMovieDir, newMovieFilename, movieFile):
-    mergedMovieFilename = f'{newMovieDir}/{newMovieFilename[:-4]}_MERGED.mkv'
+    new_movie_dir = Path(newMovieDir)
+    base_path = movie_dir / newMovieFilename
+    merged_path = base_path.with_name(f"{base_path.stem}_MERGED{base_path.suffix}")
 
     # Merge the new file into the existing one
-    merge_result = runCommand( f'mkvmerge --output "{mergedMovieFilename}" "{newMovieDir}/{newMovieFilename}" + {movieFile}')
+    merge_result = runCommand([
+        'mkvmerge',
+        '--output',
+        merged_path,
+        base_path,
+        '+',
+        movieFile
+    ])
 
     # Extract the messy chapters
-    initial_chapters = f'{newMovieDir}/messy_movie_chapters.xml'
-    extract_result = runCommand( f'mkvextract "{mergedMovieFilename}" chapters --simple "{initial_chapters}"')
+    initial_chapters = new_movie_dir / 'messy_movie_chapters.xml'
+    extract_result = runCommand([
+        'mkvextract',
+        merged_path,
+        'chapters',
+        '--simple',
+        initial_chapters
+    ])
     
     # Fix the chapters
     chapter_count = 0
-    fixed_chapters = f'{newMovieDir}/fixed_movie_chapters.xml'
+    fixed_chapters = new_movie_dir / 'fixed_movie_chapters.xml'
     with open( initial_chapters, "r") as infile, open(fixed_chapters, "w") as outfile:
         for line in infile:
             line = line.strip()
@@ -223,21 +252,28 @@ def mergeMovies( newMovieDir, newMovieFilename, movieFile):
                 outfile.write(f"CHAPTER{chapter_count:02d}NAME=Chapter {chapter_count}\n")
     
     # load the fixed chapters back in
-    loadchapters_result = runCommand( f'mkvpropedit "{mergedMovieFilename}" --chapters "{fixed_chapters}"')
+    loadchapters_result = runCommand([
+        'mkvpropedit',
+        merged_path,
+        '--chapters',
+        fixed_chapters
+    ])
 
     # clean up
     print('Cleaning up merged files...')
-    rm_oldchapters_result = runCommand( f'rm "{initial_chapters}"')
-    rm_newchapters_result = runCommand( f'rm "{fixed_chapters}"')
-
-    rm_newfile_result = runCommand( f'rm "{movieFile}"')
-    rm_oldfile_result = runCommand( f'rm "{newMovieDir}/{newMovieFilename}"')
-    mv_mergedfile_result = runCommand( f'mv "{mergedMovieFilename}" "{newMovieDir}/{newMovieFilename}"')
+    initial_chapters.unlink(missing_ok=True)
+    fixed_chapters.unlink(missing_ok=True)
+    Path(movieFile).unlink(missing_ok=True)
+    merged_path.replace(base_path)
 
 def main():
     debug = 0
-    sourceDirectory = "/media/Seagate/temp/"
+    sourceDirectory = Path('/media/Seagate/temp/')
     targetDirectory = "/media/Seagate/Movies/"
+
+    sourceDirectory.mkdir(parents=True, exist_ok=True)
+    if not os.access(sourceDirectory, os.W_OK):
+        raise PermissionError(f"Destination {sourceDirectory} is not writable (check if drive mounted read-only).")
 
     # Check what's there
     matched = checkMountPoint(debug)
@@ -251,32 +287,51 @@ def main():
         if len(matched) == 0:
             print('No media able to be mounted at /dev/sr0... exiting')
             exit(1)
+        
+    moviePath = Path(matched)
+    movieFile = sourceDirectory / Path(moviePath.name).with_suffix('.mkv')
+    movieToProcess = moviePath.name.replace('_', ' ')
 
-    moviePath = matched[-1]
-    movieFile = f"{sourceDirectory}/{moviePath.split('/')[-1]}.mkv"
-    movieToProcess = moviePath.split('/')[-1].replace('_', ' ')
-
-    if not os.path.isfile(movieFile):
+    if not movieFile.exists():
         # check for VIDEO_TS
-        if not os.path.isdir(f'{moviePath}/VIDEO_TS'):
+        video_dir = moviePath / 'VIDEO_TS'
+        if not video_dir.is_dir():
             print(f'No valid VIDEO_TS directory in {moviePath}, exiting')
             exit(1)
     
         print(f'Processing: {moviePath}\n')
 
         # Handbrake Scan
-        handbrakeScan_result = runCommand( f'HandBrakeCLI -i {moviePath}/VIDEO_TS/ -t 0')
-        # if not verify_handbrake_scan(handbrakeScan_result.stderr):
-        handbrake_title = find_handbrake_title(handbrakeScan_result.stderr)
+        handbrakeScan_result = runCommand([
+            'HandBrakeCLI',
+            '-i',
+            video_dir,
+            '-t',
+            '0'
+        ])
+        handbrake_title, chapter_range = find_handbrake_title(handbrakeScan_result.stderr)
         if handbrake_title is None:
             print('Scan was unsuccessful... exiting')
             exit(1)
 
-        print(f'Scan was successful! Now processing title {handbrake_title} with Handbrake')
-        runCommandWithProgress( f'HandBrakeCLI -i {moviePath}/VIDEO_TS/ -o {movieFile} -t {handbrake_title}')
+        print(f'Scan was successful! Now processing Title {handbrake_title} with Handbrake')
+        runCommandWithProgress([
+            'HandBrakeCLI',
+            '-i',
+            video_dir,
+            '-o',
+            movieFile,
+            '-t',
+            str(handbrake_title),
+            '--angle',
+            '1',
+            '-c',
+            chapter_range
+        ])
     else: # TODO: Fix this... should be able to start mid-workflow
         print(f'Movie file {movieFile} already exists, organizing this first')
-        
+
+    # TODO: Move this before the scan
     movie = selectMovie(movieToProcess)
     while movie is None:
         movie = selectMovie(input(f'Please input another search:\n'))
@@ -287,6 +342,7 @@ def main():
 
     print(f"Creating directory for '{movie.title}' from file {movieFile}")
 
+    # TODO: migrate these to Path() objects
     newMovieDir = f'{targetDirectory}{movie.title} ({movie.release_date[:4]}) {{tmdb-{movie.id}}}'
     newMovieFilename = f'{movie.title} ({movie.release_date[:4]}) {{tmdb-{movie.id}}}{Path(movieFile).suffix}'
 
